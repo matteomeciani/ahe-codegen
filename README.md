@@ -1,6 +1,6 @@
 # Fast Exact Adaptive Histogram Equalization
 
-A Python code generator that emits C/SIMD kernels for exact sliding-window adaptive histogram equalization (AHE), specialized to the image size, window radius and gray-level count. The best generated kernel runs 10.8× faster than our exact baseline.
+We implemented a code generator for exact adaptive histogram equalization (AHE), which adjusts each pixel’s intensity based on its rank within a surrounding window.
 
 ![Exact AHE applied to a foggy landscape](assets/hero.gif)
 
@@ -8,166 +8,20 @@ A Python code generator that emits C/SIMD kernels for exact sliding-window adapt
 
 This was a four-person team project for the Advanced Systems Lab (How to Write Fast Numerical Code) at ETH Zurich, spring 2026. The full write-up is in [`docs/report.pdf`](docs/report.pdf) and the final presentation is in [`docs/slides.pdf`](docs/slides.pdf).
 
-## Results at a glance
-
-All numbers come from the report. Unless noted otherwise they were measured on one isolated P-core of an Intel Core i7-1360P (Raptor Lake) with turbo off, using GCC 13.3.0, `-O3 -fno-tree-vectorize -ffast-math -march=native`, on a natural 8-bit grayscale image, with warm-cache Linux PMU core cycles.
-
-| Result | Value |
-|---|---|
-| Best generated dense kernel, 4096 × 4096, R = 32, G = 256 | **55.03 cycles/pixel** |
-| Speedup over the exact row-by-row baseline (594.56 cycles/pixel) | **10.8×** |
-| Speedup over our hand-written AVX2 column-histogram kernel (194.69 cycles/pixel) | **3.5×** |
-| Speedup over the baseline on a 10000 × 10000 image | 7.6× |
-| Share of the final kernel's runtime spent in the rank/CDF query | 84.1% |
-| Column tiling on very wide images (N = 512, M = 131072) | 1.52× over untiled |
-| Apple M3 Pro, NEON, 10000 × 10000, R = 128, G = 256 | 16.8× over baseline |
-
-## The problem
-
-For every pixel of an N × M image, AHE looks at the (2R + 1) × (2R + 1) window around it, clipped at the image border, and replaces the pixel by its rank inside that window. Our kernels compute the exact mid-rank used in the generalized AHE formulation of Stark [6]:
-
-```
-y = (G - 1) * (2 * #{v < x} + #{v = x}) / (2 * A)
-```
-
-where `x` is the center pixel, `v` runs over the window, `A` is the clipped window area and `G` is the number of gray levels. This is exact AHE, not CLAHE or a tile-interpolated approximation. A naive version rebuilds the window histogram for every pixel and costs Θ(NM · max(B², G)) with B = 2R + 1.
-
-In steady state the per-pixel work splits into three terms, and every optimization below targets one of them:
-
-```
-W = W_hist (histogram add/sub) + W_rank (rank/CDF query) + W_vert (vertical update)
-```
-
 ## What is in this repository
 
-The project has five parts. Each section below has one figure and one table from the report.
+The repository includes a Python code generator, C kernels, and benchmarking scripts. Given the image dimensions, window radius, and number of gray levels, the generator emits an optimized kernel for that configuration. It chooses among dense or tiled column histograms, bucketed histograms, and sparse trees.
 
-### 1. Algorithm families and the variant selector
+<img src="assets/fig1_variant_map.png" alt="Kernel selection policy by window radius and gray-level count" width="90%">
 
-We implemented several exact algorithms with different cost behavior in B and G:
+## Results
 
-| Family | Idea | Per-image cost |
-|---|---|---|
-| Row-by-row baseline | Zig-zag traversal, add the entering pixels, remove the leaving ones | Θ(NM · max(B, G)) |
-| Dense column histograms | One G-bin histogram per column, adapted from Huang's median filter [7] | Θ(NMG) |
-| Tiled column histograms | Same, processed in vertical strips so the column histograms stay in L2 | Θ(NMG) plus halo work |
-| Bucketed k-level, no column histograms | Hierarchical bucket histogram, fan-out S ≈ G^(1/k) | O(NM · (R·k + k·G^(1/k))) |
-| Sparse value tree | Radix tree with subtree counts, only stores values present in the window | O(NM · B log G) |
+- **Intel Core i7-1360P.** At 4096 × 4096, radius 32, and 256 gray levels, the generated AVX2 kernel took 55.03 cycles per pixel, 10.8× faster than the baseline and 3.5× faster than hand-written AVX2. On a 512 × 131,072 image, tiling cut the cost from 93.11 to 61.43 cycles per pixel (1.52×).
+- **Apple M3 Pro.** At 10,000 × 10,000, radius 128, and 256 gray levels, the NEON kernel ran 16.8× faster than the baseline.
 
-The generator's `--auto-select` policy picks one of these from measured crossover points:
+## My contribution
 
-![Variant selection map](assets/fig1_variant_map.png)
-
-Dense fused column histograms win for small and moderate G. The plain column-histogram scan takes over when a 32-bit window histogram makes fusion's extra masks unprofitable. The bucketed k = 3 kernel covers large G, and sparse trees cover the extreme range. A partial column-search variant (segment tree of sparse trees) is implemented but stays opt-in because it was slower in every measured cell.
-
-### 2. Optimizing the dense G = 256 path
-
-Starting from the column-histogram family, the generator bakes N, M, R, G, all strides and all integer widths into the emitted kernel as compile-time constants. For R = 32 the window histogram fits in `uint16_t` (at most 4225 per bin) and the column histogram in `uint8_t` (at most 65 per bin), which halves the hot footprint and doubles AVX2 lane count compared to 32-bit bins. The kernel is split into top/interior/bottom row bands and five column phases, so the hot interior loop has no border checks.
-
-The largest single gain came from fusing the rank query into the histogram update: each 16-bin vector is loaded once, updated, stored and accumulated in the same iteration, scanning only the shorter side of the histogram (below or above the center value).
-
-| Step (4096 × 4096, R = 32, G = 256) | Cycles/pixel | Speedup |
-|---|---:|---:|
-| Exact row-by-row baseline | 594.56 | 1.00× |
-| Generated AVX2 column histogram | 88.64 | 6.71× |
-| + fused symmetric rank/CDF | 57.40 | 10.36× |
-| + vertical unroll 8 (final selected kernel) | 55.03 | 10.80× |
-
-Compiler auto-vectorization alone does not get close. On the same column-histogram structure:
-
-| Implementation | Seconds | Cycles/pixel |
-|---|---:|---:|
-| Scalar column histogram, no auto-vectorization | 6.411 | 834.67 |
-| Scalar column histogram, GCC auto-vectorization | 3.711 | 482.29 |
-| Hand-written AVX2 column histogram | 1.499 | 194.69 |
-| Generated fused AVX2 column histogram | 0.469 | 60.99 |
-
-### 3. Where the time goes, and what did not work
-
-We compiled the final kernel with each cost term switched off in turn:
-
-| Run | Cycles/pixel | Cost removed |
-|---|---:|---:|
-| Full kernel | 55.03 | |
-| No rank/CDF | 8.74 | 84.1% |
-| No vertical update | 48.12 | 12.6% |
-| No histogram add/sub | 50.59 | 8.1% |
-
-Rank/CDF dominates, so we tried to make it branchless. It did not help. The branchless-left kernel executes fewer instructions and branches, but IPC drops and L1D misses rise by more than 1.6×:
-
-| Variant | Instructions | IPC | Branches | Branch misses | L1D misses | Time |
-|---|---:|---:|---:|---:|---:|---:|
-| Fused symmetric (selected) | 21.36 B | 2.20 | 1.79 B | 45.0 M | 746.9 M | 0.509 s |
-| Branchless left rank | 19.97 B | 1.91 | 0.62 B | 13.4 M | 1233.8 M | 0.545 s |
-
-Horizontal unrolling by 4 (73.77 cycles/pixel) and an output-scaling lookup table were also slower. Padding the column-histogram stride to 288 bins to avoid cache-set conflicts helped the 16-bit intermediate version by a few percent but changed the final 8-bit version by less than 1%, so it is off.
-
-### 4. Scaling in R and G
-
-These sweeps at N = M = 4096 (120 s timeout; ∞ marks a timeout) show where the dense Θ(G) model stops winning.
-
-![Scaling with window radius](assets/fig2_scaling_R.png)
-
-At G = 256 the column-histogram kernels are nearly flat in R, while the baseline and the bucketed kernel grow with the radius.
-
-![Scaling with gray levels](assets/fig3_scaling_G.png)
-
-At R = 32 the dense kernels grow with G. The bucketed kernel is the lowest finite curve up to G = 2^28, and the sparse value tree takes over around G = 2^31.
-
-| Regime (from the selector and the sweeps) | Selected family |
-|---|---|
-| G = 256, square or moderately wide image | Fused dense column histograms |
-| Larger G where fusion's masks stop paying off | Plain scan column histograms |
-| Large G at moderate R | Bucketed k = 3, no column histograms |
-| Extreme G (around 2^31 and up) | Sparse value tree |
-| Very wide row-major images | Tiled column histograms |
-
-### 5. Roofline and wide images
-
-![Roofline on Intel Raptor Lake](assets/fig4_roofline.png)
-
-With compulsory DRAM traffic Q = 2NM bytes (read the input once, write the output once), every variant sits far to the right of the 9.1 bytes/cycle memory ridge. The baseline is at 141 intops/byte and the final kernel at 262 intops/byte. The remaining gap to the 48 intops/cycle AVX2 roof comes from local histogram traffic and the instruction mix (loads, stores, widening, masking, horizontal reduction), not from DRAM bandwidth. The branchless-rank point shows that a higher intop rate does not mean a faster kernel: it reaches 14.37 intops/cycle but runs slower (0.545 s versus 0.509 s).
-
-| Variant (4096 × 4096, R = 32, G = 256) | Intops/cycle |
-|---|---:|
-| Baseline row-by-row | 0.47 |
-| Scalar column histogram | 0.79 |
-| Hand-written AVX2 column histogram | 2.54 |
-| Branchless rank diagnostic | 14.37 |
-
-![Tiled versus untiled column histograms on wide images](assets/fig5_wide_tiling.png)
-
-For short, wide images (N = 512, R = 32, G = 256) the M · G column-histogram state eventually spills L2. Tiling into vertical strips costs extra halo work, so it loses at M = 4096 and wins from M = 8192 on, reaching 1.52× at M = 131072.
-
-| M | Untiled (cycles/pixel) | Best tiled (cycles/pixel) |
-|---:|---:|---:|
-| 4096 | 57.85 | 63.31 |
-| 8192 | 67.88 | 62.45 |
-| 32768 | 70.36 | 59.38 |
-| 131072 | 93.11 | 61.43 |
-| 262144 | 97.94 | 72.59 |
-
-## Who built what
-
-This was a team project by Michael Helcig, Matteo Meciani, Adam Mernissi Arifi and Ahmed Tlili. The per-person split below follows the contributions section of the report and the git history.
-
-**My part (Matteo Meciani):**
-- Profiled the baseline and the column-histogram kernel and found the bottlenecks in type conversion and in stalls from the histogram data dependency.
-- Rank/CDF computation in scalar code and in the generator: left/right (symmetric) summation and multiple accumulators.
-- Helped structure the code generator and refactored it into the current `src/generate_ahe` package; added `restrict` qualifiers and fixed type-casting and lane-crossing bugs in the emitted SIMD code.
-- Integer-operation counting (`include/intop_counter.h` and the counters in the generator) used for the roofline work coordinate.
-- Plotting and analysis scripts: `roofline.py`, `perf_vs_input.py`, `performance_plots.py` and `variant_map_plot.py`.
-
-**Teammates:**
-- Michael Helcig: bucketed k-level CDF tree, sparse value tree and partial column search for large G; row-band and column-phase specialization; the 8-bit 32-wide rank path, the fused symmetric kernel and narrowest-safe integer-type selection; column-histogram tiling; NEON ports.
-- Adam Mernissi Arifi: dense column-histogram variants, blocking and LUT experiments, branchless and horizontal-unroll variants, wide-image selector policy, roofline and PMU analysis of the final kernel, most of the benchmark harness.
-- Ahmed Tlili: row- and column-based baselines, the three-loop border split, column zig-zag traversal, superpages and alignment, AVX2 vectorization, and the first version of the Python code generator.
-
-**Provided or third-party:**
-- `include/kperf.h` (Apple PMU access) came with the course material and is derived from public-domain code by YaoYuan. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
-- ITK's `AdaptiveHistogramEqualizationImageFilter` [4, 5] is used only as a correctness reference in `src/itk_verify.cpp`. ITK and libpng are linked, not included.
-- Benchmark photos are downloaded at run time from picsum.photos (Unsplash photos) and are not part of the repository.
-- The project topic and the report template came from the course.
+I profiled the kernels, optimized the local rank calculation, and refactored the code generator. I also added integer-operation counters and wrote scripts for the performance plots.
 
 ## Repository layout
 
