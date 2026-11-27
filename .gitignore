@@ -1,0 +1,49 @@
+# macOS
+.DS_Store
+
+# Editor and local tool config
+.vscode/
+.idea/
+.clangd
+.claude/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Build output
+build/
+*.o
+
+# Generated kernels (rebuilt by `make` from src/generate_ahe)
+src/ahe_gen_*.c
+src/ahe_generated.c
+include/ahe_generated.h
+include/generated/
+
+# Run output: benchmark logs, regenerated plots, ITK images.
+# The figures used in the README live in plots/ and assets/.
+out/*
+!out/.gitkeep
+*.log
+experiment.csv
+klevel_eval_results.txt
+
+# Datasets: downloaded or synthesized by scripts/gen_data.py, never committed.
+data/*
+!data/README.md
+
+# Large files that belong in a GitHub release, not in git
+release-assets/
+
+# LaTeX build artifacts
+*.aux
+*.nav
+*.out
+*.snm
+*.toc
+*.synctex.gz
+*.fdb_latexmk
+*.fls
